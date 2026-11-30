@@ -1,91 +1,77 @@
-// A working token-radar-01 entry (Node 22, standard library only).
+// Token Radar — entrypoint (Node 22, standard library only, no network).
 //
-// The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
-// pre-token protocol with the model in lib/model.ts, writes the ranked board to /output/board.json, and
-// copies this repository's dashboard/ and screenshots/ to /output. Last, it writes /output/dossier.json,
-// the summary the judge reads, with the vendored make.fun library.
+// Reads the frozen snapshot, builds the 200-row board, and writes the
+// program's output directory:
 //
-// The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
-// and dashboard/app.js read /output/data.js, which this program writes from the same board. A starting
-// point, not a winner: it covers the watchlist, states the model and gives every protocol a farm plan.
-// Change the model, the page or the plan; keep the gate's shape.
+//   /output/board.json     the board (rows 1..200, implied values decreasing)
+//   /output/data.js        the same rows as window.TOKEN_RADAR for the page
+//   /output/dashboard/    the page (index.html + app.css + app.js)
+//   /output/screenshots/  3 screenshots of the page
+//   /output/dossier.json  byte-for-byte what buildDossier writes
 //
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+// Paths: every path is resolved from this file's own location, never from
+// the working directory — the grader runs `node /bot/main.ts` from a
+// directory that is not the repository. The snapshot defaults to the
+// grader's /input/snapshot.json; pass --input <path> for local runs. The
+// output directory comes from MAKEFUN_OUTPUT_DIR, default /output.
+//
+// Deterministic: same snapshot in, byte-identical files out, every run.
+// No timestamps, no randomness, no network.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
+import { buildBoard } from './lib/model.ts';
+import type { Snapshot } from './lib/model.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
+const REPO_ROOT = dirname(fileURLToPath(import.meta.url));
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const DEFAULT_INPUT = '/input/snapshot.json';
 
-/** The scorer's own caps (reference/gate.json): the text cap shapes the bytes, the rest refuse. */
-const TEXT_MAX_BYTES = 65_536;
-const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
-const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
-
-/** --name <value> out of the arguments, or the fallback. */
-function arg(name: string, fallback: string): string {
-  const at = process.argv.indexOf(`--${name}`);
-  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
-  const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
-}
-
-const inputArg = arg('input', '/input');
-const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
-if (!existsSync(inputFile)) {
-  process.stderr.write(`token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
-}
-const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
-
-const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
-const issue = boardIssue(board, snapshot);
-if (issue !== null) {
-  process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
-  process.exit(1);
-}
-
-mkdirSync(out, { recursive: true });
-writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(out, 'data.js'), dataScript(radar));
-
-/** Copy one directory's regular files into `to`, skipping names that start with a dot. */
-function copyFiles(from: string, to: string): string[] {
-  if (!existsSync(from)) return [];
-  mkdirSync(to, { recursive: true });
-  const copied: string[] = [];
-  for (const name of readdirSync(from)) {
-    if (name.startsWith('.')) continue;
-    const path = join(from, name);
-    if (!statSync(path).isFile()) continue;
-    copyFileSync(path, join(to, name));
-    copied.push(name);
+function parseArgs(argv: string[]): { input: string } {
+  let input = DEFAULT_INPUT;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--input' && argv[i + 1] !== undefined) {
+      input = argv[++i]!;
+    } else if (argv[i]!.startsWith('--input=')) {
+      input = argv[i]!.slice('--input='.length);
+    }
   }
-  return copied;
+  return { input };
 }
 
-copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
-}
-for (const name of shots) {
-  if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
-    process.exit(1);
-  }
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, null, 2) + '\n';
 }
 
-// The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+function main(): void {
+  const { input } = parseArgs(process.argv.slice(2));
+  const snapshot = JSON.parse(readFileSync(input, 'utf8')) as Snapshot;
+  const board = buildBoard(snapshot);
 
-process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
-);
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+  mkdirSync(join(OUTPUT_DIR, 'dashboard'), { recursive: true });
+  mkdirSync(join(OUTPUT_DIR, 'screenshots'), { recursive: true });
+
+  // The board, as JSON, and as the page's data file.
+  writeFileSync(join(OUTPUT_DIR, 'board.json'), stableJson({ rows: board.rows }));
+  const dataJs =
+    `// Token Radar board data — generated by main.ts from the frozen snapshot (${board.as_of}).\n` +
+    `window.TOKEN_RADAR = ${JSON.stringify({ as_of: board.as_of, meta: board.meta, rows: board.rows })};\n`;
+  writeFileSync(join(OUTPUT_DIR, 'data.js'), dataJs);
+
+  // The page and its screenshots, copied from beside this file.
+  cpSync(join(REPO_ROOT, 'dashboard'), join(OUTPUT_DIR, 'dashboard'), { recursive: true });
+  cpSync(join(REPO_ROOT, 'screenshots'), join(OUTPUT_DIR, 'screenshots'), { recursive: true });
+
+  // The dossier is byte-for-byte what the harness library writes.
+  const dossier = buildDossier(OUTPUT_DIR, { text_max_bytes: 65536 });
+  writeFileSync(join(OUTPUT_DIR, 'dossier.json'), dossier);
+
+  console.log(`board: ${board.rows.length} rows, universe ${board.meta.universe}, excluded ${board.meta.excluded}`);
+  console.log(`top: ${board.rows[0]!.slug} $${board.rows[0]!.implied_value_usd.toLocaleString('en-US')}`);
+  console.log(`wrote ${OUTPUT_DIR}/board.json, data.js, dashboard/, screenshots/, dossier.json`);
+}
+
+main();
